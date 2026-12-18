@@ -161,12 +161,13 @@ def convert_statement(statement: Statement, with_namespace=False) -> str:
 
 
 def convert_execution_unit(pu: PreparedExecutionUnit) -> str:
+    # traceback and decimal take milliseconds to import, in every execution: they are loaded on first use.
     result = """
 import values
 import sys
 import importlib
-import traceback
-from decimal import Decimal
+lazy import traceback
+lazy from decimal import Decimal
 import builtins
 """
 
@@ -305,7 +306,7 @@ def convert_encoder(values: list[Value]) -> str:
     result = """
 import sys
 import values
-from decimal import Decimal
+lazy from decimal import Decimal
 """
 
     for value in values:
