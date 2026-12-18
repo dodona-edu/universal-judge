@@ -28,6 +28,22 @@ class BaseExecutionResult:
     memory: bool
 
 
+def timeout_result(stdout: bytes | None, stderr: bytes | None) -> BaseExecutionResult:
+    """
+    The result of a command that was stopped at its time limit.
+
+    :param stdout: What was read from its stdout until then.
+    :param stderr: What was read from its stderr until then.
+    """
+    return BaseExecutionResult(
+        stdout=stdout.decode("utf-8", "backslashreplace") if stdout else "",
+        stderr=stderr.decode("utf-8", "backslashreplace") if stderr else "",
+        exit=0,
+        timeout=True,
+        memory=False,
+    )
+
+
 def run_command(
     directory: Path,
     timeout: float | None,
@@ -61,13 +77,7 @@ def run_command(
             check=check,
         )
     except subprocess.TimeoutExpired as e:
-        return BaseExecutionResult(
-            stdout=e.stdout.decode("utf-8", "backslashreplace") if e.stdout else "",
-            stderr=e.stderr.decode("utf-8", "backslashreplace") if e.stderr else "",
-            exit=0,
-            timeout=True,
-            memory=False,
-        )
+        return timeout_result(e.stdout, e.stderr)
 
     return BaseExecutionResult(
         stdout=process.stdout,
