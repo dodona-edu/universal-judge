@@ -73,6 +73,7 @@ class ForkServer:
         self._connection, theirs = socket.socketpair()
         self._ready = False
         self._retired = False
+        self._received = b""
         try:
             self._process = subprocess.Popen(
                 [*command, str(theirs.fileno())],
@@ -99,12 +100,19 @@ class ForkServer:
     def _retire(self):
         """Stop the server and its forks. From now on it starts no executions."""
         self._retired = True
-        # As long as the server is not collected, its pid is not given to another process.
-        if self._process.returncode is None:
-            # On macOS, a group with only ended processes gives a PermissionError.
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(self._process.pid, signal.SIGKILL)
-            self._process.wait()
+        if self._process.returncode is not None:
+            return
+        # The server is not collected yet, so its pid is still its own and its group's.
+        # On macOS, a group with only ended processes gives a PermissionError.
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(self._process.pid, signal.SIGKILL)
+        try:
+            self._process.wait(GRACE_PERIOD)
+        except subprocess.TimeoutExpired:
+            # The signal did not reach the server through its group.
+            self._process.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self._process.wait(GRACE_PERIOD)
 
     def run(
         self,
@@ -136,20 +144,24 @@ class ForkServer:
 
         :raises OSError: The server closed the connection.
         """
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            self._connection.settimeout(remaining)
         try:
-            data = self._connection.recv(4, socket.MSG_WAITALL)
+            # A number can arrive in parts. What came before the deadline is kept.
+            while len(self._received) < 4:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    self._connection.settimeout(remaining)
+                part = self._connection.recv(4 - len(self._received))
+                if not part:
+                    raise ConnectionError("The fork server closed the connection.")
+                self._received += part
         except TimeoutError:
             return None
         finally:
             self._connection.settimeout(None)
-        if len(data) < 4:
-            raise ConnectionError("The fork server closed the connection.")
-        return int.from_bytes(data, "little", signed=True)
+        number, self._received = self._received, b""
+        return int.from_bytes(number, "little", signed=True)
 
     def _run(
         self,

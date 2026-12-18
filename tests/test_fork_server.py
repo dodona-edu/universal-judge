@@ -239,6 +239,47 @@ def test_server_that_does_not_answer_holds_the_judge_until_the_time_limit(
     assert time.monotonic() - start < 0.5 + GRACE_PERIOD
 
 
+def test_server_that_cannot_be_signalled_through_its_group_is_killed(
+    tmp_path: Path, mocker: MockerFixture
+):
+    mocker.patch("os.killpg", side_effect=PermissionError)
+    start = time.monotonic()
+    server = ForkServer([sys.executable, "-c", "import time\ntime.sleep(30)"])
+    try:
+        with pytest.raises(ForkServerError):
+            server.run(tmp_path, 0.5, "execution.pyc", [], "")
+    finally:
+        server.close()
+
+    assert time.monotonic() - start < 0.5 + 2 * GRACE_PERIOD
+
+
+def test_answers_that_arrive_in_parts_are_read(tmp_path: Path):
+    answers_in_parts = """
+        import os, socket, sys, time
+        connection = socket.socket(fileno=int(sys.argv[1]))
+        def send(number):
+            data = number.to_bytes(4, "little", signed=True)
+            connection.sendall(data[:1])
+            time.sleep(0.05)
+            connection.sendall(data[1:])
+        send(0)
+        _, fds, _, _ = socket.recv_fds(connection, 4096, 3)
+        for fd in fds:
+            os.close(fd)
+        send(os.getpid())
+        send(3)
+        connection.recv(1)
+        """
+    server = ForkServer([sys.executable, "-c", textwrap.dedent(answers_in_parts)])
+    try:
+        result = server.run(tmp_path, 30, "execution.pyc", [], "")
+    finally:
+        server.close()
+
+    assert result == BaseExecutionResult("", "", 3, timeout=False, memory=False)
+
+
 def test_server_that_its_fork_stops_is_retired_at_the_time_limit(
     own_fork_server: ForkServer, tmp_path: Path
 ):
