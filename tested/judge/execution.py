@@ -133,6 +133,7 @@ def execute_file(
     :param fork_server: Runs the file as a fork, in place of a new process.
 
     :return: The result of the execution.
+    :raises ExecutionLostError: The fork server lost the execution.
     """
     _logger.info(f"Starting execution on file {executable_name}")
     arguments = [argument] if argument else []
@@ -307,7 +308,6 @@ def execute_unit(
             fork_server=fork_server,
         )
     except ExecutionLostError:
-        # It may have changed its directory, so it cannot run again.
         _logger.exception("The fork server lost unit %s.", unit.name)
         return Status.INTERNAL_ERROR
 

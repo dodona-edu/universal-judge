@@ -148,8 +148,7 @@ class Language(ABC):
         The command that starts a process which runs executions as forks of itself,
         for languages where that is faster than a new process per execution.
 
-        The process gets the file descriptor of a socket as last argument, and talks
-        to tested.judge.forking over it.
+        tested.judge.forking describes what the process has to do.
 
         :return: The command, or None if executions are always new processes.
         """

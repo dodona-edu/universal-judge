@@ -10,7 +10,9 @@ import socket
 import sys
 import textwrap
 import time
+from contextlib import closing
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from pytest_mock import MockerFixture
@@ -31,47 +33,44 @@ pytestmark = [
     pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork"),
 ]
 
-# Per program: its source, its stdin and its arguments.
+
+class Program(NamedTuple):
+    source: str
+    stdin: str | None = ""
+    arguments: tuple[str, ...] = ()
+    timeout: float = 30
+
+
 PROGRAMS = {
-    "stdin and stdout": (
+    "stdin and stdout": Program(
         """
         import sys
         for line in sys.stdin:
             print(line.upper(), end="")
         sys.stderr.write("done")
         """,
-        "a\nb\nc",
-        [],
+        stdin="a\nb\nc",
     ),
-    "stdin runs out": ("print(input())\nprint(input())", "one\n", []),
-    "exit code": ("import sys\nprint('before')\nsys.exit(3)", "", []),
-    "exit message": ("import sys\nsys.exit('message')", "", []),
-    "os._exit": ("import os, sys\nsys.stdout.write('kept')\nos._exit(7)", "", []),
-    "uncaught exception": (
+    "stdin runs out": Program("print(input())\nprint(input())", stdin="one\n"),
+    "exit code": Program("import sys\nprint('before')\nsys.exit(3)"),
+    "exit message": Program("import sys\nsys.exit('message')"),
+    "os._exit": Program("import os, sys\nsys.stdout.write('kept')\nos._exit(7)"),
+    "uncaught exception": Program(
         """
+        import atexit, sys
+        def last():
+            print(sys.last_exc, sys.last_type, sys.last_value, sys.last_traceback.tb_lineno)
         def f():
             try:
                 return 1 / 0
             except Exception as e:
                 raise ValueError("second") from e
-        f()
-        """,
-        "",
-        [],
-    ),
-    "uncaught exception in exit work": (
-        """
-        import atexit, sys
-        def last():
-            print(sys.last_exc, sys.last_type, sys.last_value, sys.last_traceback.tb_lineno)
         atexit.register(last)
-        1 / 0
-        """,
-        "",
-        [],
+        f()
+        """
     ),
-    "keyboard interrupt": ("raise KeyboardInterrupt", "", []),
-    "exception hook that raises": (
+    "keyboard interrupt": Program("raise KeyboardInterrupt"),
+    "exception hook that raises": Program(
         """
         import sys
         def hook(*args):
@@ -79,11 +78,9 @@ PROGRAMS = {
             raise RuntimeError("in the hook")
         sys.excepthook = hook
         1 / 0
-        """,
-        "",
-        [],
+        """
     ),
-    "how it was started": (
+    "how it was started": Program(
         """
         import os, sys
         print(sys.argv, sys.orig_argv, sys.path[0] == os.getcwd())
@@ -93,102 +90,91 @@ PROGRAMS = {
         print(sorted(os.listdir("/dev/fd")))
         import helper
         """,
-        "",
-        ["a b", "c"],
+        arguments=("a b", "c"),
     ),
-    "streams": (
+    "streams": Program(
         """
         import sys
         for s in (sys.stdin, sys.stdout, sys.stderr, sys.__stdout__):
             print(s, s.buffer, s.errors, s.line_buffering, s.write_through, s.isatty())
         print(repr(sys.stdin.read()))
         """,
-        "a\r\nb\rc\n",
-        [],
+        stdin="a\r\nb\rc\n",
     ),
-    "text that is not ASCII": ("print(input())", "één ∀\n", []),
-    "inherited stdin": ("import sys\nprint(sys.stdin.isatty())", None, []),
-    "bytes that are no text": (
+    "text that is not ASCII": Program("print(input())", stdin="één ∀\n"),
+    "inherited stdin": Program("import sys\nprint(sys.stdin.isatty())", stdin=None),
+    "bytes that are no text": Program(
         """
         import sys
         sys.stdout.buffer.write(b"a\\xff\\xfeb\\r\\nc\\rd")
         sys.stderr.write("\\udcff")
-        """,
-        "",
-        [],
+        """
     ),
-    "large input and output": (
+    "large input and output": Program(
         """
         import sys
         data = sys.stdin.read()
         sys.stdout.write(data)
         sys.stderr.write(data)
         """,
-        "x\n" * 500_000,
-        [],
+        stdin="x\n" * 500_000,
     ),
-    "input that is not read": ("print('done')", "x" * 1_000_000, []),
-    "input that is read after closing its output": (
+    "input that is not read": Program("print('done')", stdin="x" * 1_000_000),
+    "input that is read after closing its output": Program(
         """
         import os, sys
         os.close(1)
         os.close(2)
         sys.exit(0 if len(sys.stdin.read()) == 1_000_000 else 3)
         """,
-        "x" * 1_000_000,
-        [],
+        stdin="x" * 1_000_000,
     ),
-    "work at exit": (
+    "work at exit": Program(
         """
         import atexit, threading, time
         atexit.register(lambda: print("at exit"))
         threading.Thread(target=lambda: (time.sleep(0.1), print("thread"))).start()
         print("main")
-        """,
-        "",
-        [],
+        """
     ),
-    "killed": (
+    "killed": Program(
         """
         import os, signal
         print("before", flush=True)
         os.kill(os.getpid(), signal.SIGKILL)
-        """,
-        "",
-        [],
+        """
     ),
-    "time limit": ("import time\nprint('one\\rtwo')\ntime.sleep(30)", "", []),
-    "time limit after closing its output": (
-        "import os, time\nos.close(1)\nos.close(2)\ntime.sleep(30)",
-        "",
-        [],
+    "time limit": Program("import time\nprint('one\\rtwo')\ntime.sleep(30)", timeout=1),
+    "time limit after closing its output": Program(
+        "import os, time\nos.close(1)\nos.close(2)\ntime.sleep(30)", timeout=1
     ),
 }
 
+# Stand-ins for the server. They get the file descriptor of the socket as argument.
+NEVER_READY = "import time\ntime.sleep(30)"
+CONNECTED = textwrap.dedent("""
+    import os, socket, sys, time
+    connection = socket.socket(fileno=int(sys.argv[1]))
+    def send(number):
+        data = number.to_bytes(4, "little", signed=True)
+        connection.sendall(data[:1])
+        time.sleep(0.05)
+        connection.sendall(data[1:])
+    def request():
+        _, fds, _, _ = socket.recv_fds(connection, 4096, 3)
+        for fd in fds:
+            os.close(fd)
+    send(0)
+    """)
+READY_AND_SILENT = CONNECTED + "time.sleep(30)"
+ANSWERS_IN_PARTS = (
+    CONNECTED + "request()\nsend(os.getpid())\nsend(3)\nconnection.recv(1)"
+)
+LOSES_THE_EXECUTION = CONNECTED + "request()\nsend(os.getpid())"
 
-@pytest.fixture(scope="module")
-def fork_server():
-    command = Python().fork_server()
-    assert command is not None
-    server = ForkServer(command)
-    yield server
-    server.close()
 
-
-@pytest.mark.parametrize("program", PROGRAMS)
-def test_fork_gives_what_a_new_process_gives(
-    program: str, fork_server: ForkServer, tmp_path: Path
-):
-    source, stdin, arguments = PROGRAMS[program]
-    (tmp_path / "helper.py").write_text("print('helper imported')\n")
-    file = compiled(tmp_path, source)
-    timeout = 1 if "time limit" in program else 30
-    command = Python().execution(tmp_path, file, arguments)
-
-    expected = run_command(tmp_path, timeout, command, stdin)
-    actual = fork_server.run(tmp_path, timeout, file, arguments, stdin)
-
-    assert actual == expected
+def stand_in(script: str) -> list[str]:
+    return [sys.executable, "-c", script]
 
 
 def compiled(directory: Path, source: str) -> str:
@@ -201,39 +187,49 @@ def compiled(directory: Path, source: str) -> str:
     return "execution.pyc"
 
 
-@pytest.fixture
-def own_fork_server():
+def python_fork_server():
     command = Python().fork_server()
     assert command is not None
-    server = ForkServer(command)
-    yield server
-    server.close()
+    with closing(ForkServer(command)) as server:
+        yield server
+
+
+shared_fork_server = pytest.fixture(scope="module")(python_fork_server)
+fork_server = pytest.fixture(python_fork_server)
+
+
+@pytest.mark.parametrize("name", PROGRAMS)
+def test_fork_gives_what_a_new_process_gives(
+    name: str, shared_fork_server: ForkServer, tmp_path: Path
+):
+    program = PROGRAMS[name]
+    arguments = list(program.arguments)
+    (tmp_path / "helper.py").write_text("print('helper imported')\n")
+    file = compiled(tmp_path, program.source)
+    command = Python().execution(tmp_path, file, arguments)
+
+    expected = run_command(tmp_path, program.timeout, command, program.stdin)
+    actual = shared_fork_server.run(
+        tmp_path, program.timeout, file, arguments, program.stdin
+    )
+
+    assert actual == expected
 
 
 def test_server_that_does_not_start_runs_nothing(tmp_path: Path):
-    server = ForkServer([sys.executable, "-c", "pass"])
-    try:
-        with pytest.raises(ForkServerError):
-            server.run(tmp_path, 30, "execution.pyc", [], "")
-    finally:
-        server.close()
+    with (
+        closing(ForkServer(stand_in("pass"))) as server,
+        pytest.raises(ForkServerError),
+    ):
+        server.run(tmp_path, 30, "execution.pyc", [], "")
 
 
 def test_server_that_does_not_answer_holds_the_judge_until_the_time_limit(
     tmp_path: Path,
 ):
-    ready_and_silent = (
-        "import socket, sys, time\n"
-        "connection = socket.socket(fileno=int(sys.argv[1]))\n"
-        "connection.sendall(bytes(4))\n"
-        "time.sleep(30)"
-    )
     start = time.monotonic()
-    server = ForkServer([sys.executable, "-c", ready_and_silent])
-    try:
+    with closing(ForkServer(stand_in(READY_AND_SILENT))) as server:
         result = server.run(tmp_path, 0.5, "execution.pyc", [], "")
-    finally:
-        server.close()
 
     assert result == BaseExecutionResult("", "", 0, timeout=True, memory=False)
     assert time.monotonic() - start < 0.5 + GRACE_PERIOD
@@ -244,44 +240,24 @@ def test_server_that_cannot_be_signalled_through_its_group_is_killed(
 ):
     mocker.patch("os.killpg", side_effect=PermissionError)
     start = time.monotonic()
-    server = ForkServer([sys.executable, "-c", "import time\ntime.sleep(30)"])
-    try:
-        with pytest.raises(ForkServerError):
-            server.run(tmp_path, 0.5, "execution.pyc", [], "")
-    finally:
-        server.close()
+    with (
+        closing(ForkServer(stand_in(NEVER_READY))) as server,
+        pytest.raises(ForkServerError),
+    ):
+        server.run(tmp_path, 0.5, "execution.pyc", [], "")
 
-    assert time.monotonic() - start < 0.5 + 2 * GRACE_PERIOD
+    assert time.monotonic() - start < 0.5 + GRACE_PERIOD
 
 
 def test_answers_that_arrive_in_parts_are_read(tmp_path: Path):
-    answers_in_parts = """
-        import os, socket, sys, time
-        connection = socket.socket(fileno=int(sys.argv[1]))
-        def send(number):
-            data = number.to_bytes(4, "little", signed=True)
-            connection.sendall(data[:1])
-            time.sleep(0.05)
-            connection.sendall(data[1:])
-        send(0)
-        _, fds, _, _ = socket.recv_fds(connection, 4096, 3)
-        for fd in fds:
-            os.close(fd)
-        send(os.getpid())
-        send(3)
-        connection.recv(1)
-        """
-    server = ForkServer([sys.executable, "-c", textwrap.dedent(answers_in_parts)])
-    try:
+    with closing(ForkServer(stand_in(ANSWERS_IN_PARTS))) as server:
         result = server.run(tmp_path, 30, "execution.pyc", [], "")
-    finally:
-        server.close()
 
     assert result == BaseExecutionResult("", "", 3, timeout=False, memory=False)
 
 
-def test_server_that_its_fork_stops_is_retired_at_the_time_limit(
-    own_fork_server: ForkServer, tmp_path: Path
+def test_server_that_its_fork_stops_is_killed_at_the_time_limit(
+    fork_server: ForkServer, tmp_path: Path
 ):
     stops_the_server = """
         import os, signal
@@ -291,16 +267,14 @@ def test_server_that_its_fork_stops_is_retired_at_the_time_limit(
     file = compiled(tmp_path, stops_the_server)
     start = time.monotonic()
 
-    result = own_fork_server.run(tmp_path, 0.5, file, [], "")
+    result = fork_server.run(tmp_path, 0.5, file, [], "")
 
     assert result == BaseExecutionResult("before\n", "", 0, timeout=True, memory=False)
     assert time.monotonic() - start < 0.5 + 2 * GRACE_PERIOD
-    with pytest.raises(ForkServerError):
-        own_fork_server.run(tmp_path, 30, file, [], "")
 
 
 def test_execution_of_which_the_exit_code_is_lost_ran_once(
-    own_fork_server: ForkServer, tmp_path: Path
+    fork_server: ForkServer, tmp_path: Path
 ):
     kills_the_server = """
         import os, signal
@@ -311,30 +285,28 @@ def test_execution_of_which_the_exit_code_is_lost_ran_once(
     file = compiled(tmp_path, kills_the_server)
 
     with pytest.raises(ExecutionLostError):
-        own_fork_server.run(tmp_path, 30, file, [], "")
+        fork_server.run(tmp_path, 30, file, [], "")
 
     assert (tmp_path / "ran").read_text() == "x"
-    with pytest.raises(ForkServerError):
-        own_fork_server.run(tmp_path, 30, file, [], "")
 
 
 def test_pipe_that_cannot_be_made_leaves_no_open_descriptors(
-    own_fork_server: ForkServer, tmp_path: Path, mocker: MockerFixture
+    tmp_path: Path, mocker: MockerFixture
 ):
-    file = compiled(tmp_path, "print('hello')")
-    own_fork_server.run(tmp_path, 30, file, [], "")
     open_before = os.listdir("/dev/fd")
     pipe = os.pipe
     mocker.patch("os.pipe", side_effect=[pipe(), OSError(errno.EMFILE, "too many")])
+    command = Python().fork_server()
+    assert command is not None
 
-    with pytest.raises(ForkServerError):
-        own_fork_server.run(tmp_path, 30, file, [], "")
+    with closing(ForkServer(command)) as server, pytest.raises(ForkServerError):
+        server.run(tmp_path, 30, "execution.pyc", [], "")
 
     assert os.listdir("/dev/fd") == open_before
 
 
 def test_request_that_arrives_in_parts_is_run(
-    own_fork_server: ForkServer, tmp_path: Path, mocker: MockerFixture
+    fork_server: ForkServer, tmp_path: Path, mocker: MockerFixture
 ):
     def send_in_parts(connection: socket.socket, buffers: list[bytes], fds: list[int]):
         (request,) = buffers
@@ -348,13 +320,13 @@ def test_request_that_arrives_in_parts_is_run(
     mocker.patch("socket.send_fds", side_effect=send_in_parts)
     file = compiled(tmp_path, "import sys\nprint(sys.argv[1:])")
 
-    result = own_fork_server.run(tmp_path, 30, file, ["a", "b"], "")
+    result = fork_server.run(tmp_path, 30, file, ["a", "b"], "")
 
     assert result.stdout == "['a', 'b']\n"
 
 
 def test_request_without_all_descriptors_starts_no_fork(
-    own_fork_server: ForkServer, tmp_path: Path, mocker: MockerFixture
+    fork_server: ForkServer, tmp_path: Path, mocker: MockerFixture
 ):
     send_fds = socket.send_fds
     mocker.patch(
@@ -366,7 +338,7 @@ def test_request_without_all_descriptors_starts_no_fork(
     file = compiled(tmp_path, "open('ran', 'w').close()")
 
     with pytest.raises(ForkServerError):
-        own_fork_server.run(tmp_path, 30, file, [], "")
+        fork_server.run(tmp_path, 30, file, [], "")
 
     assert not (tmp_path / "ran").exists()
 
@@ -384,56 +356,57 @@ def judge_echo(
 def test_units_run_as_forks_from_three_units(
     tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
-    run = mocker.spy(ForkServer, "_run")
+    fork = mocker.spy(ForkServer, "run")
+    new_process = mocker.spy(execution, "run_command")
 
     statuses = judge_echo(tmp_path, pytestconfig, "three-contexts-stdin.yaml")
 
     assert statuses == ["correct"] * 3
-    assert run.call_count == 3
+    assert (fork.call_count, new_process.call_count) == (3, 0)
 
 
-def test_units_run_as_new_processes_below_three_units(
-    tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
+@pytest.mark.parametrize(
+    ("suite", "options"),
+    [
+        pytest.param("two-contexts-stdin.yaml", None, id="below three units"),
+        pytest.param(
+            "three-contexts-stdin.yaml", {"options": {"parallel": True}}, id="parallel"
+        ),
+    ],
+)
+def test_units_run_as_new_processes_without_a_server(
+    suite: str,
+    options: dict | None,
+    tmp_path: Path,
+    pytestconfig: pytest.Config,
+    mocker: MockerFixture,
 ):
     start = mocker.spy(ForkServer, "__init__")
 
-    statuses = judge_echo(tmp_path, pytestconfig, "two-contexts-stdin.yaml")
+    statuses = judge_echo(tmp_path, pytestconfig, suite, options)
 
-    assert statuses == ["correct"] * 2
+    assert set(statuses) == {"correct"}
     assert start.call_count == 0
 
 
-def test_units_run_as_new_processes_in_parallel(
+def test_units_run_as_new_processes_when_the_server_does_not_start(
     tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
-    start = mocker.spy(ForkServer, "__init__")
-
-    statuses = judge_echo(
-        tmp_path,
-        pytestconfig,
-        "three-contexts-stdin.yaml",
-        {"options": {"parallel": True}},
-    )
-
-    assert statuses == ["correct"] * 3
-    assert start.call_count == 0
-
-
-def test_units_run_as_new_processes_when_the_server_starts_none(
-    tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
-):
-    run = mocker.patch.object(ForkServer, "_run", side_effect=ForkServerError)
+    mocker.patch.object(Python, "fork_server", return_value=stand_in("pass"))
+    new_process = mocker.spy(execution, "run_command")
 
     statuses = judge_echo(tmp_path, pytestconfig, "three-contexts-stdin.yaml")
 
     assert statuses == ["correct"] * 3
-    assert run.call_count == 1
+    assert new_process.call_count == 3
 
 
 def test_unit_that_the_server_lost_is_not_run_again(
     tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
-    mocker.patch.object(ForkServer, "_run", side_effect=ExecutionLostError)
+    mocker.patch.object(
+        Python, "fork_server", return_value=stand_in(LOSES_THE_EXECUTION)
+    )
     new_process = mocker.spy(execution, "run_command")
 
     statuses = judge_echo(tmp_path, pytestconfig, "three-contexts-stdin.yaml")

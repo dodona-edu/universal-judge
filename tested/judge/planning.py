@@ -11,7 +11,6 @@ from attrs import define, field
 
 from tested.configs import Bundle
 from tested.dodona import AnnotateCode, Message, Status
-from tested.judge.forking import ForkServer
 from tested.languages.conventionalize import execution_name
 from tested.languages.language import FileFilter
 from tested.testsuite import (
@@ -111,8 +110,6 @@ class ExecutionPlan:
 
     # Stuff that is set after the plan has been made.
     files: list[str] | FileFilter  # The files we need for execution.
-    # Runs the executions, if the language has one and it is worth starting.
-    fork_server: ForkServer | None = None
 
     def remaining_time(self) -> float:
         return self.max_time - (time.perf_counter() - self.start_time)

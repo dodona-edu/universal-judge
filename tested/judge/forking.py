@@ -1,18 +1,19 @@
 """
 Run executions as forks of one process that the language provides (`Language.fork_server`),
-in place of a new process per execution. For Python this saves the start of an interpreter
-for every execution.
+in place of a new process per execution.
 
 `ForkServer.run` gives what `run_command` gives for the same execution.
 
-What goes over the socket, every number as 4 bytes, little-endian and signed:
+The server gets the file descriptor of a socket as last argument. What goes over that
+socket, every number as 4 bytes, little-endian and signed:
 
 - The server sends a number when it is ready.
 - A request is the length of its text and the text: the working directory, the file and
   its arguments, separated by NUL. The file descriptors for stdin, stdout and stderr go
   with it.
 - The server answers with the pid of the fork, or 0 when it did not fork, and with the
-  exit code when the fork has ended.
+  exit code when the fork has ended: negative for a signal, as in `subprocess`. Only
+  then does it read the next request.
 """
 
 import contextlib
@@ -28,7 +29,7 @@ from pathlib import Path
 from tested.judge.utils import BaseExecutionResult, timeout_result
 
 # How long the server gets for what takes it no work: reporting a fork that was killed,
-# and ending when the judge closes the connection.
+# and ending when it is killed itself.
 GRACE_PERIOD = 1.0
 
 
@@ -67,12 +68,10 @@ class ForkServer:
 
     def __init__(self, command: list[str]):
         """
-        :param command: Starts the server. The file descriptor of its socket is added
-                        as last argument.
+        :param command: What `Language.fork_server` gives.
         """
         self._connection, theirs = socket.socketpair()
         self._ready = False
-        self._retired = False
         self._received = b""
         try:
             self._process = subprocess.Popen(
@@ -90,29 +89,17 @@ class ForkServer:
             theirs.close()
 
     def close(self):
-        """End the server. It ends by itself when it is not running an execution."""
+        """Stop the server and its forks. From then on it starts no executions."""
         self._connection.close()
-        try:
-            self._process.wait(GRACE_PERIOD)
-        except subprocess.TimeoutExpired:
-            self._retire()
-
-    def _retire(self):
-        """Stop the server and its forks. From now on it starts no executions."""
-        self._retired = True
         if self._process.returncode is not None:
             return
         # The server is not collected yet, so its pid is still its own and its group's.
         # On macOS, a group with only ended processes gives a PermissionError.
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(self._process.pid, signal.SIGKILL)
-        try:
+        self._process.kill()  # in case the signal to the group failed
+        with contextlib.suppress(subprocess.TimeoutExpired):
             self._process.wait(GRACE_PERIOD)
-        except subprocess.TimeoutExpired:
-            # The signal did not reach the server through its group.
-            self._process.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                self._process.wait(GRACE_PERIOD)
 
     def run(
         self,
@@ -129,13 +116,13 @@ class ForkServer:
         :raises ExecutionLostError: The server stopped answering after it got the
                                     execution.
         """
-        if self._retired:
+        if self._connection.fileno() < 0:  # closed
             raise ForkServerError()
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
             return self._run(directory, deadline, file, arguments, stdin)
         except BaseException:
-            self._retire()
+            self.close()
             raise
 
     def _receive(self, deadline: float | None) -> int | None:
@@ -145,7 +132,7 @@ class ForkServer:
         :raises OSError: The server closed the connection.
         """
         try:
-            # A number can arrive in parts. What came before the deadline is kept.
+            # A part of a number that came before the deadline is kept for the next call.
             while len(self._received) < 4:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
@@ -183,7 +170,9 @@ class ForkServer:
                 stdin_of_fork, to_stdin = (
                     (None, None) if stdin is None else _pipe(pipes)
                 )
-                text = "\0".join([str(directory.resolve()), file, *arguments]).encode()
+                text = "\0".join(
+                    [os.path.abspath(directory), file, *arguments]
+                ).encode()
                 socket.send_fds(
                     self._connection,
                     [len(text).to_bytes(4, "little", signed=True) + text],
@@ -205,18 +194,19 @@ class ForkServer:
                 if pid == 0:
                     raise ForkServerError()
                 if pid is None:
-                    # Time is up before the server said whether it forked.
-                    self._retire()
+                    self.close()
                     return timeout_result(None, None)
 
-                read = _communicate(deadline, stdin or "", to_stdin, stdout, stderr)
+                stdout_read, stderr_read = _communicate(
+                    deadline, stdin or "", to_stdin, stdout, stderr
+                )
                 exit_code = self._receive(deadline)
                 if exit_code is None:
                     self._kill(pid)
-                    return timeout_result(bytes(read[0]), bytes(read[1]))
+                    return timeout_result(bytes(stdout_read), bytes(stderr_read))
                 return BaseExecutionResult(
-                    stdout=_text(read[0]),
-                    stderr=_text(read[1]),
+                    stdout=_text(stdout_read),
+                    stderr=_text(stderr_read),
                     exit=exit_code,
                     timeout=False,
                     memory=exit_code == -9,
@@ -225,15 +215,15 @@ class ForkServer:
                 raise ExecutionLostError() from error
 
     def _kill(self, pid: int):
-        """Kill a fork at its time limit. A server that does not report it is retired."""
+        """Kill a fork at its time limit. A server that does not report it is closed."""
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
         try:
-            reported = self._receive(time.monotonic() + GRACE_PERIOD) is not None
+            if self._receive(time.monotonic() + GRACE_PERIOD) is not None:
+                return
         except OSError:
-            reported = False
-        if not reported:
-            self._retire()
+            pass  # closed, like a server that does not report in time
+        self.close()
 
 
 def _communicate(
@@ -249,15 +239,14 @@ def _communicate(
     :return: What was read from stdout and from stderr.
     """
     to_write = memoryview(stdin.encode(_encoding(), "backslashreplace"))
-    output = {stdout.fileno(): bytearray(), stderr.fileno(): bytearray()}
-    streams = {stdout.fileno(): stdout, stderr.fileno(): stderr}
-    with selectors.DefaultSelector() as selector:
-        for fd in output:
-            selector.register(fd, selectors.EVENT_READ)
+    stdout_read, stderr_read = bytearray(), bytearray()
+    # Like `subprocess`: without an object in the kernel per execution.
+    with selectors.PollSelector() as selector:
+        selector.register(stdout, selectors.EVENT_READ, (stdout, stdout_read))
+        selector.register(stderr, selectors.EVENT_READ, (stderr, stderr_read))
         if to_stdin is not None and to_write:
-            streams[to_stdin.fileno()] = to_stdin
             os.set_blocking(to_stdin.fileno(), False)
-            selector.register(to_stdin.fileno(), selectors.EVENT_WRITE)
+            selector.register(to_stdin, selectors.EVENT_WRITE, (to_stdin, None))
         elif to_stdin is not None:
             to_stdin.close()
 
@@ -266,9 +255,10 @@ def _communicate(
             if wait is not None and wait <= 0:
                 break
             for key, _ in selector.select(wait):
-                if key.fd in output:
+                stream, read = key.data
+                if read is not None:
                     if data := os.read(key.fd, 65536):
-                        output[key.fd] += data
+                        read.extend(data)
                         continue
                 else:
                     try:
@@ -277,7 +267,6 @@ def _communicate(
                         to_write = to_write[:0]
                     if to_write:
                         continue
-                selector.unregister(key.fd)
-                streams[key.fd].close()
-    stdout_read, stderr_read = output.values()
+                selector.unregister(stream)
+                stream.close()
     return stdout_read, stderr_read

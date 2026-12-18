@@ -1,9 +1,9 @@
 import logging
 import shutil
 import time
-from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, closing, nullcontext
+from functools import partial
 from pathlib import Path
 
 from attrs import evolve
@@ -203,11 +203,6 @@ def judge(bundle: Bundle):
 
     _logger.info("Starting execution")
 
-    def _process_one_unit(
-        index: int,
-    ) -> tuple[CompilationResult, ExecutionResult | None, Path]:
-        return _execute_one_unit(bundle, plan, compilation_results, index)
-
     if bundle.config.options.parallel:
         max_workers = None
     else:
@@ -216,9 +211,16 @@ def judge(bundle: Bundle):
     _logger.debug("Executing with %s workers", max_workers)
 
     with (
-        _fork_server(bundle, plan),
+        _fork_server(bundle, plan.units) as fork_server,
         ThreadPoolExecutor(max_workers=max_workers) as executor,
     ):
+        _process_one_unit = partial(
+            _execute_one_unit,
+            bundle,
+            plan,
+            compilation_results,
+            fork_server=fork_server,
+        )
         # Outlast the processes' deadline, so a process that timed out is collected first.
         remaining_time = plan.remaining_time() + float(bundle.config.time_limit) * 0.05
         results = executor.map(
@@ -263,29 +265,25 @@ def judge(bundle: Bundle):
 FORK_SERVER_MINIMUM_UNITS = 3
 
 
-@contextmanager
-def _fork_server(bundle: Bundle, plan: ExecutionPlan) -> Generator[None]:
+def _fork_server(
+    bundle: Bundle, units: list[PlannedExecutionUnit]
+) -> AbstractContextManager[ForkServer | None]:
     """
-    Give the plan a fork server for as long as its units are executed, if the language
-    has one. The server runs one execution at a time, so it is not used when the units
-    run in parallel.
+    A fork server to execute these units with, if the language has one. The server runs
+    one execution at a time, so there is none when the units run in parallel.
     """
     command = bundle.language.fork_server()
     if (
-        command is not None
-        and not bundle.config.options.parallel
-        and len(plan.units) >= FORK_SERVER_MINIMUM_UNITS
+        command is None
+        or bundle.config.options.parallel
+        or len(units) < FORK_SERVER_MINIMUM_UNITS
     ):
-        try:
-            plan.fork_server = ForkServer(command)
-        except OSError:
-            _logger.warning("Could not start the fork server.", exc_info=True)
+        return nullcontext()
     try:
-        yield
-    finally:
-        if plan.fork_server is not None:
-            plan.fork_server.close()
-            plan.fork_server = None
+        return closing(ForkServer(command))
+    except OSError:
+        _logger.warning("Could not start the fork server.", exc_info=True)
+        return nullcontext()
 
 
 def _execute_one_unit(
@@ -293,6 +291,7 @@ def _execute_one_unit(
     plan: ExecutionPlan,
     compilation_results: CompilationResult | None,
     index: int,
+    fork_server: ForkServer | None,
 ) -> tuple[CompilationResult, ExecutionResult | None, Path]:
     planned_unit = plan.units[index]
     # Prepare the unit.
@@ -315,7 +314,7 @@ def _execute_one_unit(
             execution_dir,
             dependencies,
             remaining_time,
-            plan.fork_server,
+            fork_server,
         )
         if isinstance(execution_result_or_status, Status):
             local_compilation_results.status = execution_result_or_status

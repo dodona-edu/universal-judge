@@ -2,9 +2,8 @@
 A process that runs compiled Python executions as forks of itself, which saves the start
 of an interpreter per execution.
 
-The judge starts it once, as `python3 -u fork_server.py <socket>`, and sends a request per
-execution over the socket. tested.judge.forking is the judge's side and describes what
-goes over the socket.
+The judge starts it once and sends a request per execution over a socket.
+tested.judge.forking is the judge's side and describes what goes over the socket.
 
 A fork behaves as `python3 -u <file> <arguments>` in that directory, with these exceptions:
 
@@ -58,18 +57,20 @@ def _become_execution(
         if fd > 2:
             os.close(fd)
     os.chdir(cwd)
+    path = os.path.abspath(file)
 
     sys.stdin = sys.__stdin__ = _stream(0)
     sys.stdout = sys.__stdout__ = _stream(1)
     sys.stderr = sys.__stderr__ = _stream(2)
 
+    # In place of this file and its arguments.
+    sys.orig_argv[-len(sys.argv) :] = [file, *arguments]
     sys.argv = [file, *arguments]
-    sys.orig_argv[-2:] = sys.argv  # in place of this file and its socket
-    sys.path[0] = cwd
+    sys.path[0] = os.path.dirname(path)
     main = type(sys)("__main__")
-    loader = SourcelessFileLoader("__main__", os.path.abspath(file))
+    loader = SourcelessFileLoader("__main__", path)
     main.__dict__.update(
-        __file__=loader.path, __loader__=loader, __builtins__=sys.modules["builtins"]
+        __file__=path, __loader__=loader, __builtins__=sys.modules["builtins"]
     )
     sys.modules["__main__"] = main
     return loader.get_code("__main__"), main.__dict__
@@ -90,7 +91,7 @@ def _next_request(connection: _socket.socket) -> tuple[list[str], list[int]]:
         for at in range(0, len(data) - 3, 4)
     ]
     # The request can arrive in parts. The file descriptors come with the first one.
-    if size:
+    if 0 < len(size) < 4:
         size += connection.recv(4 - len(size), _socket.MSG_WAITALL)
     if len(size) < 4:
         sys.exit(0)
@@ -98,14 +99,18 @@ def _next_request(connection: _socket.socket) -> tuple[list[str], list[int]]:
     text = connection.recv(length, _socket.MSG_WAITALL)
     if len(text) < length:
         sys.exit(0)
-    if len(fds) != 3 or flags & _socket.MSG_CTRUNC or text.count(b"\0") < 1:
+    if len(fds) != 3 or flags & _socket.MSG_CTRUNC or b"\0" not in text:
         return [], fds
     return text.decode().split("\0"), fds
 
 
+def _send(connection: _socket.socket, number: int):
+    connection.sendall(number.to_bytes(4, "little", signed=True))
+
+
 def _next_execution(connection: _socket.socket) -> tuple:
     """Answer the judge's requests. Returns in a fork only, with what it has to run."""
-    connection.sendall(bytes(4))  # ready
+    _send(connection, 0)  # ready
     while True:
         request, fds = _next_request(connection)
         try:
@@ -118,11 +123,10 @@ def _next_execution(connection: _socket.socket) -> tuple:
             return _become_execution(cwd, file, arguments, fds)
         for fd in fds:
             os.close(fd)
-        connection.sendall((pid or 0).to_bytes(4, "little", signed=True))
+        _send(connection, pid or 0)
         if pid:
             _, status = os.waitpid(pid, 0)
-            exit_code = os.waitstatus_to_exitcode(status)
-            connection.sendall(exit_code.to_bytes(4, "little", signed=True))
+            _send(connection, os.waitstatus_to_exitcode(status))
 
 
 def _report(error: BaseException):
@@ -159,8 +163,7 @@ def _report(error: BaseException):
 
 if __name__ == "__main__":
     # The execution runs from here and not from a function, to keep the stack as shallow
-    # as it can be. It ends this process like it ends an interpreter: by reaching the end,
-    # by SystemExit or by another exception.
+    # as it can be.
     _code, _namespace = _next_execution(_socket.socket(fileno=int(sys.argv[1])))
     _uncaught = None
     try:
