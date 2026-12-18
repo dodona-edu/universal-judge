@@ -9,7 +9,7 @@ from attrs import define
 from tested.configs import Bundle
 from tested.dodona import Status
 from tested.judge.compilation import process_compile_results, run_compilation
-from tested.judge.forking import ForkServer, ForkServerError
+from tested.judge.forking import ExecutionLostError, ForkServer, ForkServerError
 from tested.judge.planning import CompilationResult, ExecutionPlan, PlannedExecutionUnit
 from tested.judge.utils import (
     BaseExecutionResult,
@@ -144,7 +144,7 @@ def execute_file(
                 working_directory, remaining, executable_name, arguments, stdin
             )
         except ForkServerError:
-            _logger.warning("The fork server did not answer, using a new process.")
+            _logger.warning("The fork server did not start %s.", executable_name)
             if remaining is not None:
                 remaining -= time.monotonic() - start
 
@@ -296,15 +296,20 @@ def execute_unit(
     stdin = unit.get_stdin(bundle.config.resources)
 
     # Do the execution.
-    base_result = execute_file(
-        bundle,
-        executable_name=executable.name,
-        working_directory=execution_dir,
-        stdin=stdin,
-        argument=argument,
-        remaining=remaining_time,
-        fork_server=fork_server,
-    )
+    try:
+        base_result = execute_file(
+            bundle,
+            executable_name=executable.name,
+            working_directory=execution_dir,
+            stdin=stdin,
+            argument=argument,
+            remaining=remaining_time,
+            fork_server=fork_server,
+        )
+    except ExecutionLostError:
+        # It may have changed its directory, so it cannot run again.
+        _logger.exception("The fork server lost unit %s.", unit.name)
+        return Status.INTERNAL_ERROR
 
     testcase_identifier = f"--{bundle.testcase_separator_secret}-- SEP"
     context_identifier = f"--{bundle.context_separator_secret}-- SEP"
