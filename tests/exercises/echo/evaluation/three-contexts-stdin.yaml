@@ -1,0 +1,11 @@
+- tab: "Echo"
+  contexts:
+    - testcases:
+        - stdin: "one\n"
+          stdout: "one\n"
+    - testcases:
+        - stdin: "two\n"
+          stdout: "two\n"
+    - testcases:
+        - stdin: "three\n"
+          stdout: "three\n"

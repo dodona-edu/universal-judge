@@ -1,6 +1,7 @@
 import itertools
 import logging
 import shutil
+import time
 from pathlib import Path
 
 from attrs import define
@@ -8,6 +9,7 @@ from attrs import define
 from tested.configs import Bundle
 from tested.dodona import Status
 from tested.judge.compilation import process_compile_results, run_compilation
+from tested.judge.forking import ForkServer, ForkServerError
 from tested.judge.planning import CompilationResult, ExecutionPlan, PlannedExecutionUnit
 from tested.judge.utils import (
     BaseExecutionResult,
@@ -113,6 +115,7 @@ def execute_file(
     remaining: float | None,
     stdin: str | None = None,
     argument: str | None = None,
+    fork_server: ForkServer | None = None,
 ) -> BaseExecutionResult:
     """
     Execute a file.
@@ -127,15 +130,28 @@ def execute_file(
     :param executable_name: The executable that should be executed. This file
                             will not be present in the dependency list.
     :param remaining: The max amount of time.
+    :param fork_server: Runs the file as a fork, in place of a new process.
 
     :return: The result of the execution.
     """
     _logger.info(f"Starting execution on file {executable_name}")
+    arguments = [argument] if argument else []
+
+    if fork_server is not None:
+        start = time.monotonic()
+        try:
+            return fork_server.run(
+                working_directory, remaining, executable_name, arguments, stdin
+            )
+        except ForkServerError:
+            _logger.warning("The fork server did not answer, using a new process.")
+            if remaining is not None:
+                remaining -= time.monotonic() - start
 
     command = bundle.language.execution(
         cwd=working_directory,
         file=executable_name,
-        arguments=[argument] if argument else [],
+        arguments=arguments,
     )
     _logger.debug("Executing %s in directory %s", command, working_directory)
 
@@ -244,6 +260,7 @@ def execute_unit(
     execution_dir: Path,
     dependencies: list[Path],
     remaining_time: float,
+    fork_server: ForkServer | None = None,
 ) -> ExecutionResult | Status:
     """
     Execute a unit.
@@ -256,6 +273,7 @@ def execute_unit(
     :param execution_dir: The directory in which we execute.
     :param dependencies: The dependencies.
     :param remaining_time: The remaining time for this execution.
+    :param fork_server: Runs the unit as a fork, in place of a new process.
     """
     _logger.info(f"Executing unit {unit.name}")
 
@@ -285,6 +303,7 @@ def execute_unit(
         stdin=stdin,
         argument=argument,
         remaining=remaining_time,
+        fork_server=fork_server,
     )
 
     testcase_identifier = f"--{bundle.testcase_separator_secret}-- SEP"

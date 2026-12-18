@@ -148,6 +148,11 @@ class Python(Language):
     def execution(self, cwd: Path, file: str, arguments: list[str]) -> Command:
         return [_executable(), "-u", file, *arguments]
 
+    def fork_server(self) -> Command | None:
+        if not hasattr(os, "fork"):
+            return None
+        return [_executable(), "-u", str(Path(__file__).parent / "fork_server.py")]
+
     def linter(self, remaining: float) -> tuple[list[Message], list[AnnotateCode]]:
         # Import locally to prevent errors.
         from tested.languages.python import linter

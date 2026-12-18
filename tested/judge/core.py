@@ -1,7 +1,9 @@
 import logging
 import shutil
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 from attrs import evolve
@@ -36,6 +38,7 @@ from tested.judge.execution import (
     execute_unit,
     set_up_unit,
 )
+from tested.judge.forking import ForkServer
 from tested.judge.linter import run_linter
 from tested.judge.planning import (
     CompilationResult,
@@ -212,7 +215,10 @@ def judge(bundle: Bundle):
 
     _logger.debug("Executing with %s workers", max_workers)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    with (
+        _fork_server(bundle, plan),
+        ThreadPoolExecutor(max_workers=max_workers) as executor,
+    ):
         # Outlast the processes' deadline, so a process that timed out is collected first.
         remaining_time = plan.remaining_time() + float(bundle.config.time_limit) * 0.05
         results = executor.map(
@@ -253,6 +259,35 @@ def judge(bundle: Bundle):
     terminate(bundle, collector, Status.CORRECT)
 
 
+# Starting a fork server costs about as much as it saves on two or three executions.
+FORK_SERVER_MINIMUM_UNITS = 3
+
+
+@contextmanager
+def _fork_server(bundle: Bundle, plan: ExecutionPlan) -> Generator[None]:
+    """
+    Give the plan a fork server for as long as its units are executed, if the language
+    has one. The server runs one execution at a time, so it is not used when the units
+    run in parallel.
+    """
+    command = bundle.language.fork_server()
+    if (
+        command is not None
+        and not bundle.config.options.parallel
+        and len(plan.units) >= FORK_SERVER_MINIMUM_UNITS
+    ):
+        try:
+            plan.fork_server = ForkServer(command)
+        except OSError:
+            _logger.warning("Could not start the fork server.", exc_info=True)
+    try:
+        yield
+    finally:
+        if plan.fork_server is not None:
+            plan.fork_server.close()
+            plan.fork_server = None
+
+
 def _execute_one_unit(
     bundle: Bundle,
     plan: ExecutionPlan,
@@ -275,7 +310,12 @@ def _execute_one_unit(
     if local_compilation_results.status == Status.CORRECT:
         remaining_time = plan.remaining_time()
         execution_result_or_status = execute_unit(
-            bundle, planned_unit, execution_dir, dependencies, remaining_time
+            bundle,
+            planned_unit,
+            execution_dir,
+            dependencies,
+            remaining_time,
+            plan.fork_server,
         )
         if isinstance(execution_result_or_status, Status):
             local_compilation_results.status = execution_result_or_status
