@@ -4,4 +4,6 @@
 
 DIR="$(dirname $0)"
 cd "$DIR" || exit
-python -m tested
+# -B: Dodona gives every submission a new copy of the judge, so the bytecode files of the
+# judge's modules would be written (about 1 MB) and never read.
+python -B -m tested
