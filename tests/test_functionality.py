@@ -19,7 +19,7 @@ from tested.dodona import Status
 from tested.features import Construct
 from tested.internationalization import get_i18n_string
 from tested.judge.execution import ExecutionResult
-from tested.languages import LANGUAGES, get_language
+from tested.languages import get_language, language_class
 from tested.languages.generation import get_readable_input
 from tested.oracles import text
 from tested.testsuite import (
@@ -376,7 +376,7 @@ def test_batch_compilation(
     language: str, tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
     config_ = {"options": {"mode": "batch"}}
-    lang_class = LANGUAGES[language]
+    lang_class = language_class(language)
     spy = mocker.spy(lang_class, "compilation")
     conf = configuration(
         pytestconfig, "echo", language, tmp_path, "two.tson", "correct", config_
@@ -407,7 +407,7 @@ def test_batch_compilation_fallback_skipped_for_main_only_suite(
     language: str, tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
     config_ = {"options": {"allow_fallback": True}}
-    lang_class = LANGUAGES[language]
+    lang_class = language_class(language)
     spy = mocker.spy(lang_class, "compilation")
     conf = configuration(
         pytestconfig, "echo", language, tmp_path, "two.tson", "comp-error", config_
@@ -440,7 +440,7 @@ def test_batch_compilation_fallback_taken_for_main_only_suite_with_after_code(
     tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
     config_ = {"options": {"allow_fallback": True}}
-    spy = mocker.spy(LANGUAGES["c"], "compilation")
+    spy = mocker.spy(language_class("c"), "compilation")
     conf = configuration(
         pytestconfig,
         "echo",
@@ -465,7 +465,7 @@ def test_batch_compilation_fallback(
     language: str, tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
     config_ = {"options": {"allow_fallback": True}}
-    lang_class = LANGUAGES[language]
+    lang_class = language_class(language)
     spy = mocker.spy(lang_class, "compilation")
     conf = configuration(
         pytestconfig,
@@ -489,7 +489,7 @@ def test_batch_compilation_no_fallback(
     language: str, tmp_path: Path, pytestconfig: pytest.Config, mocker: MockerFixture
 ):
     config_ = {"options": {"allow_fallback": False}}
-    lang_class = LANGUAGES[language]
+    lang_class = language_class(language)
     spy = mocker.spy(lang_class, "compilation")
     conf = configuration(
         pytestconfig, "echo", language, tmp_path, "two.tson", "comp-error", config_
@@ -537,7 +537,7 @@ def test_batch_compilation_no_fallback_runtime(
 def test_unit_without_main_file_does_not_fail_later_units(
     tmp_path: Path, pytestconfig: pytest.Config, monkeypatch: pytest.MonkeyPatch
 ):
-    python = LANGUAGES["python"]
+    python = language_class("python")
     original = python.find_main_file
 
     def find_main_file(self, files, name):

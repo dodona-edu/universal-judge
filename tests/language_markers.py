@@ -1,7 +1,7 @@
 import pytest
 
 from tested.features import Construct
-from tested.languages import LANGUAGES
+from tested.languages import LANGUAGES, language_class
 
 ALL_LANGUAGES = LANGUAGES.keys()
 
@@ -26,7 +26,7 @@ SERIALIZABLE_LANGUAGES = ALL_LANGUAGES
 def test_object_languages_support_objects(language: str):
     assert language in LANGUAGES
 
-    config = LANGUAGES[language]()
+    config = language_class(language)()
 
     assert Construct.OBJECTS in config.supported_constructs()
 
@@ -35,7 +35,7 @@ def test_object_languages_support_objects(language: str):
 def test_exception_languages_support_exceptions(language: str):
     assert language in LANGUAGES
 
-    config = LANGUAGES[language]()
+    config = language_class(language)()
 
     assert Construct.EXCEPTIONS in config.supported_constructs()
 

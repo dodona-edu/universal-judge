@@ -22,7 +22,7 @@ from tested.datatypes import (
 )
 from tested.descriptions.renderer import render_one_statement
 from tested.dsl import parse_string
-from tested.languages import LANGUAGES
+from tested.languages import language_class
 from tested.languages.c.generators import convert_value as c_convert_value
 from tested.languages.cpp.generators import CPPGenerator
 from tested.languages.generation import generate_statement, get_readable_input
@@ -255,7 +255,7 @@ def test_cpp_main_trailing_return_type(tmp_path: Path, pytestconfig: pytest.Conf
 @pytest.mark.cpp
 def test_cpp_function_assignment():
     statement_string = "test: string = foo()"
-    cpp = LANGUAGES["cpp"]()
+    cpp = language_class("cpp")()
     result = cpp.generate_statement(parse_string(statement_string))
 
     assert result == "std::string test = foo()"
@@ -264,7 +264,7 @@ def test_cpp_function_assignment():
 @pytest.mark.cpp
 def test_cpp_complex_function_assignment():
     statement_string = 'test = { "a": foo() }'
-    cpp = LANGUAGES["cpp"]()
+    cpp = language_class("cpp")()
     result = cpp.generate_statement(parse_string(statement_string))
 
     assert result == 'std::map<std::string, std::any> test = {{"a", foo()}}'
@@ -273,7 +273,7 @@ def test_cpp_complex_function_assignment():
 @pytest.mark.cpp
 def test_cpp_types_get_cast_within_functions():
     statement_string = 'test: string = foo(1, "2", [3, 4], (5, 6), {7: 8})'
-    cpp = LANGUAGES["cpp"]()
+    cpp = language_class("cpp")()
     result = cpp.generate_statement(parse_string(statement_string))
 
     int_p = "std::intmax_t(1)"
@@ -290,7 +290,7 @@ def test_cpp_types_get_cast_within_functions():
 @pytest.mark.cpp
 def test_cpp_complex_type_assignment():
     statement_string = "test = {'1': [2 , (3, {4, 5})]}"
-    cpp = LANGUAGES["cpp"]()
+    cpp = language_class("cpp")()
     result = cpp.generate_statement(parse_string(statement_string))
 
     variant_types = [
@@ -310,7 +310,7 @@ def test_cpp_complex_type_assignment():
 
 @pytest.mark.cpp
 def test_cpp_static_functions():
-    cpp = LANGUAGES["cpp"]()
+    cpp = language_class("cpp")()
     object_function = "foo.bar()"
     result = cpp.generate_statement(parse_string(object_function))
 
@@ -369,7 +369,7 @@ def test_cpp_results_survive_crash_and_timeout(
 @pytest.mark.typescript
 def test_typescript_array_typing():
     statement_string = "test = ['test', True, 10, 10.1, None, {'wow': 10}]"
-    ts = LANGUAGES["typescript"]()
+    ts = language_class("typescript")()
     result = ts.generate_statement(parse_string(statement_string))
     types = ["string", "boolean", "number", "object", "null"]
     permutations = list(itertools.permutations(types))
@@ -384,7 +384,7 @@ def test_typescript_array_typing():
 @pytest.mark.typescript
 def test_typescript_set_typing():
     statement_string = "test = {'test', True, 10, 10.1, None, {'wow': 10}}"
-    ts = LANGUAGES["typescript"]()
+    ts = language_class("typescript")()
     result = ts.generate_statement(parse_string(statement_string))
     types = ["string", "boolean", "number", "object", "null"]
     permutations = list(itertools.permutations(types))
@@ -399,12 +399,12 @@ def test_typescript_set_typing():
 @pytest.mark.typescript
 def test_typescript_function_call_typing():
     statement_string = "test = {'test', True, testing(10)}"
-    ts = LANGUAGES["typescript"]()
+    ts = language_class("typescript")()
     result = ts.generate_statement(parse_string(statement_string))
     assert result == 'let test : Set<any> = new Set(["test", true, testing(10)])'
 
     statement_string = "test = ['test', True, testing(10)]"
-    ts = LANGUAGES["typescript"]()
+    ts = language_class("typescript")()
     result = ts.generate_statement(parse_string(statement_string))
     assert result == 'let test : Array<any> = ["test", true, testing(10)]'
 
@@ -1289,7 +1289,7 @@ def test_python_set_elements_and_map_keys_are_hashable(value, rendered, expected
 def test_kotlin_main_is_renamed(source: str, expected: str, tmp_path: Path):
     solution = tmp_path / "submission.kt"
     solution.write_text(source)
-    LANGUAGES["kotlin"]().modify_solution(solution)
+    language_class("kotlin")().modify_solution(solution)
     assert solution.read_text() == expected
 
 
