@@ -5,6 +5,7 @@ Tests for specific aspects of certain language implementations.
 import html
 import itertools
 import shutil
+import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -1415,3 +1416,28 @@ def test_python_empty_set_argument(tmp_path: Path, pytestconfig: pytest.Config):
     assert updates.find_status_enum() == ["correct"]
     description = updates.find_next("start-testcase")["description"]["description"]
     assert description == "kind(set())"
+
+
+def test_python_execution_loads_slow_modules_on_first_use(
+    tmp_path: Path, pytestconfig: pytest.Config
+):
+    conf = configuration(
+        pytestconfig, "echo", "python", tmp_path, "one.tson", "correct"
+    )
+    execute_config(conf)
+    [execution] = tmp_path.rglob("common/execution_0.py")
+    slow = {"dataclasses", "decimal", "json", "traceback"}
+    code = (
+        "import runpy, sys\n"
+        f"runpy.run_path({execution.name!r})\n"
+        f"print('\\nloaded:', *sorted({slow!r} & set(sys.modules)))\n"
+    )
+    process = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", code],
+        cwd=execution.parent,
+        input="input-1\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert process.stdout.splitlines()[-1] == "loaded:"
