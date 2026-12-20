@@ -487,3 +487,26 @@ def test_file_combinations(language: str, tmp_path: Path, pytestconfig: pytest.C
     result = execute_config(conf)
     updates = assert_valid_output(result, pytestconfig)
     assert updates.find_status_enum() == ["correct"] * 4
+
+
+@pytest.mark.parametrize(
+    "suite, submission, stdin",
+    [
+        ("plan-lax-workdir.yaml", "correct-workdir", ""),
+        ("one.tson", "correct", "input-1\n"),
+        ("plan-stdin-multiline-args.yaml", "correct", None),
+    ],
+)
+def test_io_exercise_debug_stdin(
+    suite: str,
+    submission: str,
+    stdin: str | None,
+    tmp_path: Path,
+    pytestconfig: pytest.Config,
+):
+    (tmp_path / "workdir-extra.txt").write_text("workdir content\n")
+    conf = configuration(pytestconfig, "echo", "python", tmp_path, suite, submission)
+    result = execute_config(conf)
+    updates = assert_valid_output(result, pytestconfig)
+    [close] = updates.find_all("close-context")
+    assert close.get("data", {}).get("stdin") == stdin

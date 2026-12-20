@@ -434,13 +434,20 @@ def _process_results(
             #       since it only differs a bit.
             meta_statements = []
             meta_stdin = None
+            # The debugger replays a main call with its stdin, but cannot pass arguments.
+            replayable = True
             for case in planned.context.testcases:
                 if case.is_main_testcase():
                     assert isinstance(case.input, MainInput)
-                    if isinstance(case.input.stdin, TextData):
+                    if case.input.arguments:
+                        replayable = False
+                    elif isinstance(case.input.stdin, TextData):
                         meta_stdin = case.input.stdin.get_data_as_string(
                             bundle.config.resources
                         )
+                    else:
+                        # An empty stdin tells Dodona the main call can be replayed.
+                        meta_stdin = ""
                 elif isinstance(case.input, Statement):
                     stmt = generate_statement(bundle, case.input)
                     meta_statements.append(stmt)
@@ -450,11 +457,13 @@ def _process_results(
                 else:
                     raise AssertionError(f"Found unknown case input type: {case.input}")
 
-            if meta_statements:
+            if meta_statements and replayable:
                 meta_statements = "\n".join(meta_statements)
             else:
                 # Don't add empty statements
                 meta_statements = None
+            if not replayable:
+                meta_stdin = None
 
             meta_files = _get_meta_files(bundle, planned)
 
