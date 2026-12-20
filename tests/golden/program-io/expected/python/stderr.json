@@ -130,9 +130,7 @@
  },
  {
   "command": "close-context",
-  "data": {
-   "stdin": "TESTed\nJudge\n"
-  }
+  "data": {}
  },
  {
   "command": "start-context"
@@ -186,7 +184,9 @@
  },
  {
   "command": "close-context",
-  "data": {}
+  "data": {
+   "stdin": ""
+  }
  },
  {
   "command": "close-tab"
