@@ -5,7 +5,7 @@
 # It should not contain any development tools or dependencies.
 # Add those to dev-dependencies.sh instead.
 
-FROM python:3.15.2-slim-trixie
+FROM python:3.15.3-slim-trixie
 
 ARG GCC_MAJOR=14
 ARG CPPCHECK_VERSION=2.17
